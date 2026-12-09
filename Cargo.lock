@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "aimeio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows-sys 0.61.2",
 ]
@@ -3563,7 +3563,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "revlink"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "eframe",
@@ -3585,7 +3585,7 @@ dependencies = [
 
 [[package]]
 name = "revlink-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directories",
  "rand",
@@ -3598,7 +3598,7 @@ dependencies = [
 
 [[package]]
 name = "revlink-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "rand",
@@ -3610,7 +3610,7 @@ dependencies = [
 
 [[package]]
 name = "revlink-play"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3626,7 +3626,7 @@ dependencies = [
 
 [[package]]
 name = "revlink-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3635,7 +3635,7 @@ dependencies = [
 
 [[package]]
 name = "revlink-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3649,7 +3649,7 @@ dependencies = [
 
 [[package]]
 name = "revlink-title"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "base64 0.23.1",
@@ -3712,18 +3712,18 @@ dependencies = [
 
 [[package]]
 name = "rl-inject"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "rl-storebox"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "rlhook"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows-sys 0.61.2",
 ]
@@ -5482,7 +5482,7 @@ dependencies = [
 
 [[package]]
 name = "wmhook"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows-sys 0.61.2",
 ]

@@ -5,9 +5,11 @@ use std::ffi::c_void;
 use std::io::Write;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary};
 use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
-use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
+};
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualProtect};
 use windows_sys::Win32::System::ProcessStatus::K32EnumProcessModules;
 use windows_sys::Win32::System::Threading::{
@@ -1114,6 +1116,24 @@ static OWN_MODULE: AtomicUsize = AtomicUsize::new(0);
 /// patch the same slot at once.
 static SCANNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// A reference on a loaded module, which keeps it mapped until dropped.
+struct Pinned(*mut c_void);
+
+impl Pinned {
+    /// `None` if no module is loaded at `address` any more.
+    unsafe fn new(address: *mut c_void) -> Option<Pinned> {
+        let mut module = std::ptr::null_mut();
+        let ok = unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, address as *const u16, &mut module) };
+        (ok != 0).then(|| Pinned(module))
+    }
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        unsafe { FreeLibrary(self.0) };
+    }
+}
+
 /// Patches every module the program brought along, not only the
 /// executable: the game's networking lives in DLLs it loads later.
 /// Windows' own modules are left alone. Safe to call repeatedly.
@@ -1141,6 +1161,10 @@ unsafe fn patch_loaded_modules() {
         if module.is_null() || module == own_module {
             continue;
         }
+        // The game unloads libraries while this runs, and reading the
+        // headers of one that is gone crashes it. Hold each while at it.
+        let Some(pinned) = (unsafe { Pinned::new(module) }) else { continue };
+        let module = pinned.0;
         let mut path = [0u16; 1024];
         let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
         let path = String::from_utf16_lossy(&path[..len.min(path.len())]).to_ascii_lowercase();
