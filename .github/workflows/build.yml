@@ -134,6 +134,9 @@ jobs:
           rm -f AppDir/AppRun
           mv AppDir out/dolphin
       - name: Qt comes from the folder, not the system
+        # Needs the build's libraries, which a cache hit does not install;
+        # the cached folder passed this check when it was built.
+        if: steps.cache.outputs.cache-hit != 'true'
         run: |
           ldd out/dolphin/usr/bin/dolphin-emu | tee ldd.txt
           if grep "not found" ldd.txt; then exit 1; fi
