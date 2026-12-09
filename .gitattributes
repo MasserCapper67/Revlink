@@ -1,0 +1,8 @@
+# Same bytes on Linux and Windows: LF everywhere (shell scripts break with CRLF).
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.ico binary
+*.exe binary
+*.dll binary
+*.zip binary

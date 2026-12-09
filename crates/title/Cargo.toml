@@ -1,0 +1,33 @@
+[package]
+name = "revlink-title"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes = "0.9.4"
+base64 = "0.23.1"
+flate2 = "1.1.11"
+prost = "0.14"
+prost-reflect = { version = "0.16.5", features = ["serde"] }
+prost-types = "0.14"
+rand = "0.10.3"
+rcgen = "0.14.10"
+rsa = { version = "0.10.0", features = ["sha1", "pkcs1v15"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha1 = "0.11"
+thiserror = "2.0.21"
+
+# The game's billing client only offers TLS 1.2 with RSA key exchange, which
+# rustls does not implement, so OpenSSL is used everywhere: the system's on
+# Linux, a bundled static build on Windows (nothing to install there).
+[target.'cfg(not(windows))'.dependencies]
+tiny_http = { version = "0.12.0", features = ["ssl-openssl"] }
+
+[target.'cfg(windows)'.dependencies]
+tiny_http = { version = "0.12.0", features = ["ssl-openssl"] }
+openssl = { version = "0.10", features = ["vendored"] }
+
+[dev-dependencies]
+openssl = "0.10"

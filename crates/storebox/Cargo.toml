@@ -1,0 +1,15 @@
+[package]
+name = "rl-storebox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Stand-in for the shop's store server (ServerBox) that Initial D Zero starts and talks to"
+
+[lib]
+name = "storebox"
+
+[[bin]]
+name = "rl-storebox"
+path = "src/main.rs"
+
+[dependencies]

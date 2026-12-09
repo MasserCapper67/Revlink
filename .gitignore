@@ -1,0 +1,23 @@
+/target
+# game dumps and local reference builds: never committed
+/linux/
+/windows/
+/games/
+/third_party/bin/
+# open segatools source, fetched and built locally
+/third_party/segatools/
+
+# Python caches (tools/re)
+__pycache__/
+# our built Dolphin for F-Zero AX (in the release zip, not in git)
+/dolphin
+# firmware the player supplies (segaboot.gcm for F-Zero AX)
+/bios
+# notes, research and assistant instructions: kept on each developer's PC,
+# not published (only the two READMEs are)
+*.md
+!/README.md
+!/tools/dolphin/README.md
+/docs/
+.claude/
+/tools/re/

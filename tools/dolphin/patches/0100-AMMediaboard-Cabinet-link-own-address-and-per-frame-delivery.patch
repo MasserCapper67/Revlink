@@ -1,0 +1,210 @@
+AMMediaboard: cabinet link on its own address, blocks delivered once per frame
+
+revlink, 2026-12-06. Applies on top of 0003.
+
+Listening address: when TriforceIPRedirections maps this cabinet's emulated
+address (192.168.11.N) and every peer to loopback addresses, and no peer to
+this cabinet's one, the link socket listens only on the cabinet's own address,
+without SO_REUSEADDR, so that several cabinets can share one PC. In every other
+case it listens on any address, as before. Written to follow a change of
+cabinet number or port and to retry a failed bind every 5 s instead of every
+frame; neither path has been exercised.
+
+Delivery: the receive thread no longer writes into the link memory. It keeps
+the newest block of each peer, and the SearchDevices handler copies it in on
+the CPU thread, dropping any block of another size than the game set up or for
+its own slot. Seen with two cabinets on one PC: before this the game's network
+check passed in 1 of 6 starts, with it in 4 of 4.
+
+diff --git a/Source/Core/Core/HW/DVD/AMMediaboard.cpp b/Source/Core/Core/HW/DVD/AMMediaboard.cpp
+--- a/Source/Core/Core/HW/DVD/AMMediaboard.cpp
++++ b/Source/Core/Core/HW/DVD/AMMediaboard.cpp
+@@ -6,6 +6,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <bit>
++#include <mutex>
+ #include <random>
+ #include <string>
+ #include <thread>
+@@ -1003,6 +1004,10 @@
+   return last > 0 ? ((last - 1) % LINK_UNITS_PER_GROUP) : 0;
+ }
+ 
++// The newest block received from each cabinet, until the game's next SearchDevices.
++static std::mutex s_link_pending_mutex;
++static std::array<std::vector<u8>, LINK_UNITS_PER_GROUP> s_link_pending;
++
+ static void LinkHandlePacket(const u8* data, int size, const sockaddr_in& from)
+ {
+   if (size < int(LINK_HEADER_SIZE))
+@@ -1018,11 +1023,11 @@
+     return;
+   }
+ 
+-  const auto dst = GetSpanForMediaboardAddress(LINK_RAM_BASE + unit * block_size);
+-  if (dst.size() < block_size)
+-    return;
+-
+-  std::memcpy(dst.data(), data + LINK_HEADER_SIZE, block_size);
++  // This is the receive thread: leave the link memory alone, LinkApplyReceived writes it.
++  {
++    const std::lock_guard lock(s_link_pending_mutex);
++    s_link_pending[unit].assign(data + LINK_HEADER_SIZE, data + size);
++  }
+ 
+   const u32 count = ++s_link_rx;
+   if (count <= 3 || count % 1200 == 0)
+@@ -1033,10 +1038,86 @@
+   }
+ }
+ 
++// Called on the CPU thread, so a peer's block never changes while the game is using it.
++static void LinkApplyReceived()
++{
++  const std::lock_guard lock(s_link_pending_mutex);
++  for (u32 unit = 0; unit < LINK_UNITS_PER_GROUP; ++unit)
++  {
++    std::vector<u8>& block = s_link_pending[unit];
++    if (block.empty())
++      continue;
++
++    // Never write our own slot, nor a block of another size than the one the game set up.
++    const u32 block_size = s_link_block_size;
++    if (unit != LinkOwnUnit() && block.size() == block_size)
++    {
++      const auto dst = GetSpanForMediaboardAddress(LINK_RAM_BASE + unit * block_size);
++      if (dst.size() >= block_size)
++        std::memcpy(dst.data(), block.data(), block_size);
++    }
++    block.clear();
++  }
++}
++
++static void LinkStop();
++
++static sockaddr_in s_link_wanted{};
++static Clock::time_point s_link_retry_at{};
++
++// Where the link socket should listen. Normally any address. When several cabinets share one PC
++// (the redirection table maps this cabinet and every peer to loopback addresses, and no peer to
++// this cabinet's one), only this cabinet's own address.
++static sockaddr_in LinkListenAddress()
++{
++  sockaddr_in addr{};
++  addr.sin_family = AF_INET;
++  addr.sin_port = htons(s_link_port);
++  addr.sin_addr.s_addr = htonl(INADDR_ANY);
++
++  const auto own = AdjustIPv4PortFromConfig({s_game_modified_ip_address, htons(s_link_port)});
++  if (!own.has_value() || own->ip_address[0] != 127)
++    return addr;
++
++  const u32 my_last = s_game_modified_ip_address[3];
++  const u32 group_base = ((my_last > 0 ? my_last - 1 : 0) / LINK_UNITS_PER_GROUP) *
++                         LINK_UNITS_PER_GROUP;
++  for (u32 other = 0; other < s_link_num; ++other)
++  {
++    if (other == LinkOwnUnit())
++      continue;
++
++    const Common::IPv4Port emulated{Common::IPAddress{192, 168, 11, u8(group_base + other + 1)},
++                                    htons(s_link_port)};
++    const auto peer = AdjustIPv4PortFromConfig(emulated);
++    if (!peer.has_value() || peer->ip_address[0] != 127 || peer->ip_address == own->ip_address)
++      return addr;
++  }
++
++  addr.sin_port = own->port;
++  addr.sin_addr = std::bit_cast<in_addr>(own->ip_address);
++  return addr;
++}
++
+ static bool LinkStart()
+ {
++  const sockaddr_in wanted = LinkListenAddress();
++  const bool unchanged = wanted.sin_port == s_link_wanted.sin_port &&
++                         wanted.sin_addr.s_addr == s_link_wanted.sin_addr.s_addr;
+   if (s_link_running)
+-    return true;
++  {
++    if (unchanged)
++      return true;
++    // The cabinet number or the port changed (test menu), listen on the new address.
++    LinkStop();
++  }
++  else if (unchanged && Clock::now() < s_link_retry_at)
++  {
++    // This runs every frame, don't retry (and log) a failure that often.
++    return false;
++  }
++  s_link_wanted = wanted;
++  s_link_retry_at = Clock::now() + std::chrono::seconds(5);
+ 
+   const SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+   if (sock == INVALID_SOCKET)
+@@ -1045,7 +1126,8 @@
+     return false;
+   }
+ 
+-  const int reuse = 1;
++  // Address reuse would let two cabinets bind the same address and steal each other's datagrams.
++  const int reuse = wanted.sin_addr.s_addr == htonl(INADDR_ANY) ? 1 : 0;
+   setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+ #ifdef _WIN32
+   const int timeout_ms = 100;
+@@ -1057,14 +1139,12 @@
+              sizeof(timeout));
+ #endif
+ 
+-  sockaddr_in addr{};
+-  addr.sin_family = AF_INET;
+-  addr.sin_port = htons(s_link_port);
+-  addr.sin_addr.s_addr = htonl(INADDR_ANY);
++  const sockaddr_in addr = wanted;
+   if (bind(sock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0)
+   {
+-    ERROR_LOG_FMT(AMMEDIABOARD_NET, "GC-AM: link: bind(port {}) failed: {}", s_link_port,
+-                  Common::StrNetworkError());
++    ERROR_LOG_FMT(AMMEDIABOARD_NET, "GC-AM: link: bind({}:{}) failed: {}",
++                  Common::IPAddressToString(std::bit_cast<Common::IPAddress>(addr.sin_addr)),
++                  ntohs(addr.sin_port), Common::StrNetworkError());
+     closesocket(sock);
+     return false;
+   }
+@@ -1084,12 +1164,16 @@
+     }
+   });
+ 
+-  NOTICE_LOG_FMT(AMMEDIABOARD_NET, "GC-AM: link: listening on UDP port {}", s_link_port);
++  NOTICE_LOG_FMT(AMMEDIABOARD_NET, "GC-AM: link: listening on UDP {}:{}",
++                 Common::IPAddressToString(std::bit_cast<Common::IPAddress>(addr.sin_addr)),
++                 ntohs(addr.sin_port));
+   return true;
+ }
+ 
+ static void LinkStop()
+ {
++  s_link_retry_at = {};
++
+   if (!s_link_running)
+     return;
+ 
+@@ -1101,6 +1185,9 @@
+   }
+   if (s_link_thread.joinable())
+     s_link_thread.join();
++
++  for (std::vector<u8>& block : s_link_pending)
++    block.clear();
+ }
+ 
+ // Called for every SearchDevices command: send our own block to every other cabinet.
+@@ -2599,6 +2686,7 @@
+           NOTICE_LOG_FMT(AMMEDIABOARD_NET, "GC-AM:                ({:08x})", addr);
+         }
+ 
++        LinkApplyReceived();
+         LinkSendOwnBlock();
+ 
+         const auto data_span = GetSpanForMediaboardAddress(off + addr);

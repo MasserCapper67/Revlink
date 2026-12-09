@@ -1,0 +1,299 @@
+# Tests and packages on every push; on main, a version in Cargo.toml
+# (`[workspace.package] version`) that has no tag and no release yet becomes
+# a draft release, tagged when an owner publishes it.
+name: Build
+
+# Every push to a branch (a pull request shows the run of its branch);
+# tags pushed by the release job itself start nothing.
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  # The sources built here, pinned. Changing one rebuilds that part.
+  DOLPHIN_REPO: https://github.com/dolphin-emu/dolphin.git
+  DOLPHIN_COMMIT: 66d8a892203d76a1f7349ed07526089b828e3835
+  SEGATOOLS_REPO: https://github.com/Project-HINATA/segatools-banafix.git
+  SEGATOOLS_COMMIT: c58467a77199311ace6e71d8f1eba8f6d1e46626
+  CAPNHOOK_REPO: https://github.com/Project-HINATA/capnhook.git
+  CAPNHOOK_COMMIT: e45e2ed352be725ac7e6ff53558d0c0ac3faf361
+  # Bump to force the cached Dolphin builds to be made again.
+  DOLPHIN_CACHE: v2
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libudev-dev libssl-dev mingw-w64
+      - name: Rust (the version in rust-toolchain.toml)
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --target x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+      - name: Windows build (hooks and programs)
+        run: cargo build --release --target x86_64-pc-windows-gnu -p revlink -p revlink-play -p revlink-server -p rl-inject -p rl-storebox -p wmhook -p aimeio -p rlhook
+
+  segatools:
+    # capnhook declares variables right after case labels, which MinGW's
+    # GCC accepts from version 11 on; ubuntu-22.04 has GCC 10.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y mingw-w64
+      - name: Sources at the pinned revisions
+        run: |
+          fetch() { git init -q "$1" && git -C "$1" fetch -q --depth 1 "$2" "$3" && git -C "$1" checkout -q FETCH_HEAD; }
+          fetch third_party/segatools "$SEGATOOLS_REPO" "$SEGATOOLS_COMMIT"
+          fetch third_party/segatools/subprojects/capnhook "$CAPNHOOK_REPO" "$CAPNHOOK_COMMIT"
+      - run: scripts/build-segatools.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: segatools
+          path: |
+            third_party/bin/segatools/
+            third_party/segatools/LICENSE
+            third_party/segatools/subprojects/capnhook/LICENSE
+
+  # Our Dolphin, self-contained (Qt and the other libraries beside it), so
+  # it does not need the system's Qt; plus the matching source for the GPL.
+  # It is built against this runner's glibc (2.39), which linuxdeploy does
+  # not bundle: it needs a distribution from 2024 on.
+  dolphin-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: out
+          key: dolphin-linux-${{ env.DOLPHIN_COMMIT }}-${{ hashFiles('tools/dolphin/patches/**') }}-${{ env.DOLPHIN_CACHE }}
+      - name: Build libraries
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config file \
+            qt6-base-dev qt6-base-private-dev qt6-svg-dev qmake6 qt6-qpa-plugins \
+            libevdev-dev libudev-dev libxi-dev libxrandr-dev libpulse-dev libasound2-dev \
+            libusb-1.0-0-dev libcurl4-openssl-dev libbluetooth-dev libsystemd-dev \
+            libgl-dev libegl-dev libx11-xcb-dev
+      - name: Patched source
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          git init -q dolphin && cd dolphin
+          git fetch -q --depth 1 "$DOLPHIN_REPO" "$DOLPHIN_COMMIT" && git checkout -q FETCH_HEAD
+          # Prebuilt Windows Qt and FFmpeg: not used on Linux.
+          git config submodule.Externals/Qt.update none
+          git config submodule.Externals/FFmpeg-bin.update none
+          git submodule update -q --init --recursive --depth 1
+          for p in "$GITHUB_WORKSPACE"/tools/dolphin/patches/*.patch; do git apply "$p"; done
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          # Corresponding source: the patched tree with its submodules, without
+          # git data and the prebuilt Windows binaries in Externals.
+          cd .. && tar --exclude=.git --exclude=dolphin/Externals/Qt --exclude=dolphin/Externals/FFmpeg-bin \
+            -cJf "$GITHUB_WORKSPACE/out/dolphin-source-$DOLPHIN_COMMIT-patched.tar.xz" dolphin
+      - name: Build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          cd dolphin
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_ANALYTICS=OFF \
+            -DUSE_DISCORD_PRESENCE=OFF -DENABLE_AUTOUPDATE=OFF -DENABLE_TESTS=OFF \
+            -DENCODE_FRAMEDUMPS=OFF -DUSE_SYSTEM_LIBS=OFF -DENABLE_LLVM=OFF
+          cmake --build build
+      - name: Self-contained folder
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+          QMAKE: /usr/bin/qmake6
+        run: |
+          base=https://github.com/linuxdeploy
+          curl -sSfLo linuxdeploy "$base/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage"
+          curl -sSfLo linuxdeploy-plugin-qt "$base/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage"
+          chmod +x linuxdeploy linuxdeploy-plugin-qt
+          ./linuxdeploy --appdir AppDir -e dolphin/build/Binaries/dolphin-emu \
+            -d dolphin/Data/dolphin-emu.desktop -i dolphin/Data/dolphin-emu.svg --plugin qt
+          cp -rL dolphin/build/Binaries/Sys AppDir/usr/bin/Sys
+          [ -d dolphin/build/Binaries/Languages ] && cp -rL dolphin/build/Binaries/Languages AppDir/usr/bin/Languages
+          cp dolphin/COPYING AppDir/COPYING
+          cp -r dolphin/LICENSES AppDir/Licenses
+          # Qt (LGPL-3.0): the licence text and where its source is.
+          cp /usr/share/common-licenses/LGPL-3 AppDir/Licenses/Qt-LGPL-3.0.txt
+          cp /usr/share/common-licenses/GPL-3 AppDir/Licenses/Qt-GPL-3.0.txt
+          qt=$(qmake6 -query QT_VERSION)
+          printf 'Qt %s (LGPL-3.0), as packaged by Ubuntu 24.04. Source: the Ubuntu source package qt6-base %s\n(https://launchpad.net/ubuntu/+source/qt6-base) or https://download.qt.io/archive/qt/\n' "$qt" "$qt" > AppDir/Licenses/Qt-SOURCE.txt
+          # A second copy of dolphin-emu (a link to it, which artifacts copy).
+          rm -f AppDir/AppRun
+          mv AppDir out/dolphin
+      - name: Qt comes from the folder, not the system
+        run: |
+          ldd out/dolphin/usr/bin/dolphin-emu | tee ldd.txt
+          if grep "not found" ldd.txt; then exit 1; fi
+          if grep libQt6 ldd.txt | grep -v "/out/dolphin/"; then echo "Qt from the system"; exit 1; fi
+          ls out/dolphin/usr/plugins/platforms/libqxcb.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dolphin-linux
+          path: out/dolphin/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dolphin-source
+          path: out/dolphin-source-*.tar.xz
+          compression-level: 0
+
+  dolphin-windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: out
+          key: dolphin-windows-${{ env.DOLPHIN_COMMIT }}-${{ hashFiles('tools/dolphin/patches/**') }}-${{ env.DOLPHIN_CACHE }}
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          arch: x64
+      - name: Patched source
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git init -q dolphin && cd dolphin
+          git fetch -q --depth 1 "$DOLPHIN_REPO" "$DOLPHIN_COMMIT" && git checkout -q FETCH_HEAD
+          git submodule update -q --init --recursive --depth 1
+          for p in "$GITHUB_WORKSPACE"/tools/dolphin/patches/*.patch; do git apply "$p"; done
+      - name: Build
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          cd dolphin
+          cmake --preset ninja-release-x64 -DENABLE_ANALYTICS=OFF -DUSE_DISCORD_PRESENCE=OFF -DENABLE_AUTOUPDATE=OFF -DENABLE_TESTS=OFF -DENCODE_FRAMEDUMPS=OFF || exit /b 1
+          cmake --build --preset ninja-build-release-x64 || exit /b 1
+      - name: Folder with licences and the Visual C++ runtime
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $bin = "dolphin/build/release/x64/Binaries"
+          New-Item -ItemType Directory -Force out/dolphin | Out-Null
+          # Sys, COPYING, Licenses and qt.conf in Binaries may be links into
+          # the source tree, which a cached copy would lose: copy the files.
+          $linked = @('Sys', 'COPYING', 'Licenses', 'qt.conf')
+          Get-ChildItem $bin | Where-Object { $linked -notcontains $_.Name } | Copy-Item -Destination out/dolphin -Recurse
+          Copy-Item -Recurse dolphin/Data/Sys out/dolphin/Sys
+          Copy-Item dolphin/COPYING out/dolphin/COPYING
+          Copy-Item -Recurse dolphin/LICENSES out/dolphin/Licenses
+          Copy-Item dolphin/Source/Core/DolphinQt/qt.conf.win out/dolphin/qt.conf
+          $qt = (Get-ChildItem dolphin/Externals/Qt -Directory -Filter "Qt6*" | Select-Object -First 1).Name
+          "$qt (LGPL-3.0), the prebuilt Qt in Dolphin's Externals/Qt. Source: https://download.qt.io/archive/qt/" | Out-File -Encoding utf8 out/dolphin/Licenses/Qt-SOURCE.txt
+          # The runtime the build links against, so players need not install it.
+          $crt = Get-ChildItem "$env:VCToolsRedistDir\x64" -Directory -Filter "Microsoft.VC*.CRT" | Select-Object -First 1
+          if (-not $crt) { throw "no Visual C++ runtime under $env:VCToolsRedistDir" }
+          Copy-Item "$($crt.FullName)\*.dll" out/dolphin/
+          Get-ChildItem out/dolphin | Select-Object -First 40 Name
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dolphin-windows
+          path: out/dolphin/
+
+  package:
+    needs: [test, segatools, dolphin-linux, dolphin-windows]
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config libudev-dev libssl-dev mingw-w64
+      - run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --target x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - id: version
+        run: echo "version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "revlink"))')" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          name: segatools
+          path: third_party
+      - uses: actions/download-artifact@v4
+        with:
+          name: dolphin-linux
+          path: dolphin-linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: dolphin-windows
+          path: dolphin-windows
+      - name: Packages
+        env:
+          PUBLIC: 1
+          V: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p packages
+          chmod +x dolphin-linux/usr/bin/dolphin-emu
+          # Dolphin's Windows Qt comes without its licence text: the same
+          # LGPL-3.0 (and GPL-3.0 it refers to) as in the Linux folder.
+          cp dolphin-linux/Licenses/Qt-LGPL-3.0.txt dolphin-linux/Licenses/Qt-GPL-3.0.txt dolphin-windows/Licenses/
+          DOLPHIN=dolphin-linux OUT=packages/revlink-$V-linux-x86_64.tar.gz dist/make-linux-tar.sh
+          DOLPHIN_WIN=dolphin-windows OUT=packages/revlink-$V-windows-x64.zip dist/make-windows-zip.sh
+      - name: Nothing that must not be published
+        run: python3 dist/check-public.py packages/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: packages/
+          compression-level: 0
+
+  # Main only: a version that has no tag yet becomes a draft release.
+  release:
+    needs: package
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        env:
+          V: ${{ needs.package.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Drafts included; a failing API call fails the step.
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name')
+          if git ls-remote --exit-code --tags origin "refs/tags/v$V" > /dev/null; then
+            echo "v$V is already tagged: no release"; echo "new=false" >> "$GITHUB_OUTPUT"
+          elif grep -qx "v$V" <<< "$tags"; then
+            echo "a release for v$V exists already"; echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/download-artifact@v4
+        if: steps.check.outputs.new == 'true'
+        with:
+          name: packages
+          path: packages
+      - uses: actions/download-artifact@v4
+        if: steps.check.outputs.new == 'true'
+        with:
+          name: dolphin-source
+          path: packages
+      # The tag is made when the draft is published, so a failed run leaves
+      # nothing behind and the next push to main tries again.
+      - name: Draft release
+        if: steps.check.outputs.new == 'true'
+        env:
+          V: ${{ needs.package.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<EOF
+          Linux (\`revlink-$V-linux-x86_64.tar.gz\`) and Windows (\`revlink-$V-windows-x64.zip\`) packages: unpack, put your own game dumps into \`games\`, run \`revlink\`. See the README in each package.
+
+          Not included, and never will be: game files, Sega's Triforce firmware for F-Zero AX (\`segaboot.gcm\`, supply your own) and game art.
+
+          Licences: revlink is GPL-3.0-or-later (\`LICENSE.txt\`). The packages contain our build of Dolphin (GPL-2.0-or-later) with Qt (LGPL), the segatools hooks (public domain) and capnhook (MIT); their licences are in the packages. Dolphin's corresponding source is attached: \`dolphin-source-$DOLPHIN_COMMIT-patched.tar.xz\`.
+          EOF
+          gh release create "v$V" packages/* --draft --title "revlink $V" --notes-file notes.md --generate-notes --target "$GITHUB_SHA"

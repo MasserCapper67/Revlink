@@ -1,0 +1,5 @@
+# Both machines build with the same compiler: the code uses edition 2024
+# let-chains, and the Windows hooks are only tested with the GNU target.
+[toolchain]
+channel = "1.99.1"
+targets = ["x86_64-pc-windows-gnu"]

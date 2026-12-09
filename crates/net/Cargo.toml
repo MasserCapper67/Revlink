@@ -1,0 +1,13 @@
+[package]
+name = "revlink-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+rand = "0.10.3"
+revlink-proto = { version = "0.1.0", path = "../proto" }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+tracing = "0.1.44"

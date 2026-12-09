@@ -1,0 +1,21 @@
+[package]
+name = "revlink-play"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+clap = { version = "4.6.7", features = ["derive", "env"] }
+revlink-core = { version = "0.1.0", path = "../core" }
+revlink-net = { version = "0.1.0", path = "../net" }
+revlink-proto = { version = "0.1.0", path = "../proto" }
+revlink-server = { version = "0.1.0", path = "../server" }
+revlink-title = { version = "0.1.0", path = "../title" }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[[bin]]
+name = "rl-play"
+path = "src/main.rs"
